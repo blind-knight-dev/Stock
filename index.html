@@ -456,7 +456,7 @@ body.locked .wrap, body.locked .bottom-bar { display: none; }
   // ── 화면 잠금 (가족 공유용 · 클라이언트 사이드) ──────────────────────────
   // AUTH_SHA256 = 비밀번호의 SHA-256(UTF-8, hex). 비밀번호 원문은 코드·저장소에 남기지 않는다.
   // 교체/해제: scripts/set_password.py  (플레이스홀더 "REPLACE_WITH_SHA256" 이면 잠금 비활성)
-  const AUTH_SHA256 = "615ed7fb1504b0c724a296d7a69e6c7b2f9ea2c57c1d8206c5af392ebdfd25";
+  const AUTH_SHA256 = "615ed7fb1504b0c724a296d7a69e6c7b2f9ea2c57c1d8206c5afdf392ebdfd25";
   const AUTH_KEY = "sd_lock_token";
   const GATE_ACTIVE = /^[0-9a-f]{64}$/i.test(AUTH_SHA256);
   const DATA_DIR = "data/";
