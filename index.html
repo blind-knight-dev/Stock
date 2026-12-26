@@ -1804,7 +1804,7 @@ canvas.zm-canvas { display: block; width: 100%; height: 320px; touch-action: pan
     } else {
       const pts = view.points;
       const f = pts[0][0], l = pts[pts.length - 1][0];
-      sub.textContent = (desc.freq || "일별") + " " + pts.length + "개 · " + f + " ~ " + l + " (" + spanYears(f, l).toFixed(1) + "년)";
+      sub.textContent = pts.length + "개 · " + f + " ~ " + l + " (" + spanYears(f, l).toFixed(1) + "년)";
     }
   }
 
