@@ -11,13 +11,16 @@
 출력:
     data/dashboard.json          — 요약(거시·심리·실적·공포탐욕·종목 목록)
     data/symbols/<FILE>.json     — 종목별 1d/1wk/1mo 분석 + 차트 봉 데이터
+    data/history.json            — 확대 모달용 장기 시계열(그래프 클릭 시 지연 로드)
 
 외부 데이터 소스(전부 공개 API, 키·계정 불필요):
     - Naver Finance 일봉/해외지수/해외종목 (api.finance.naver.com, api.stock.naver.com)
     - Naver 환율 (USD/KRW)
-    - US Treasury 일별 국채 수익률 CSV (미 10년물)
-    - CoinGecko 비트코인 일별 시세 (USD)
-    - alternative.me Crypto Fear & Greed
+    - US Treasury 일별 국채 수익률 CSV (미 10년물 — 1990년부터 연도별)
+    - Cboe VIX 공식 이력 CSV (1990년~) / Naver .VIX 폴백
+    - CoinGecko 비트코인 일별 시세 (USD, 최근 365일)
+    - blockchain.info market-price (비트코인 올타임 일별, 2010년~)
+    - alternative.me Crypto Fear & Greed (limit=0 전체)
     - CNN Business Fear & Greed (production.dataviz.cnn.io)
     - KOSPI Monitor 요약 JSON (VKOSPI 보강, 실패 시 KRX 확인값 폴백)
     - Yahoo Finance (Naver에서 못 찾는 해외 심볼 폴백 — 429 잦음)
@@ -52,7 +55,8 @@ CACHE_DIR = Path(os.environ.get("STOCK_CACHE_DIR", str(ROOT / ".cache" / "stock"
 CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
 # 차트에 담는 최대 봉 수 (앞선 지표 계산은 전체 봉으로 수행 후 마지막 N봉만 출력)
-BAR_CAP = {"1d": 500, "1wk": 320, "1mo": 160}
+# 1wk·1mo는 올타임(API 제공 시작~현재) 전부를 담고, 일봉만 최근 500봉(약 2년)으로 제한한다.
+BAR_CAP = {"1d": 500, "1wk": 2400, "1mo": 900}
 FG_MARKETS = ["nasdaq", "kospi", "kosdaq", "dji", "crypto"]
 
 HEADERS = {
@@ -454,6 +458,63 @@ def fetch_treasury_10y(ttl: int = 1800) -> List[Dict[str, Any]]:
         pass
     stale = _cache_read_stale(cache_key)
     return stale or []
+
+
+def fetch_treasury_10y_year(year: int, ttl: Optional[int] = None) -> List[List[Any]]:
+    """미 재무부 일별 국채 수익률 곡선 CSV — 특정 연도 전체의 10년물 금리 [[YYYY-MM-DD, val], ...].
+
+    지나간 연도는 값이 바뀌지 않으므로 30일 캐시, 올해만 하루 캐시 → 매일 갱신은 올해분 1회 요청만 한다.
+    """
+    if ttl is None:
+        ttl = 86400 if year >= now_kst().year else 30 * 86400
+    cache_key = f"ust_10y_y_{year}_v2"
+    cached = _cache_read(cache_key, ttl)
+    if cached is not None:
+        return cached
+    url = (
+        "https://home.treasury.gov/resource-center/data-chart-center/interest-rates/"
+        f"daily-treasury-rates.csv/{year}/all?type=daily_treasury_yield_curve"
+        f"&field_tdr_date_value={year}&page&_format=csv"
+    )
+    try:
+        r = requests.get(url, headers={**HEADERS, "Referer": "https://home.treasury.gov/"}, timeout=8)
+        r.raise_for_status()
+        lines = [ln.strip() for ln in r.text.splitlines() if ln.strip()]
+        header = [h.strip().strip('"') for h in lines[0].split(",")]
+        idx = header.index("10 Yr")
+        out: List[List[Any]] = []
+        for ln in lines[1:]:
+            parts = [p.strip().strip('"') for p in ln.split(",")]
+            if len(parts) <= idx:
+                continue
+            try:
+                dt = datetime.strptime(parts[0], "%m/%d/%Y")
+                val = float(parts[idx])
+            except Exception:
+                continue
+            out.append([dt.strftime("%Y-%m-%d"), val])
+        out.sort(key=lambda x: x[0])
+        if out:
+            _cache_write(cache_key, out)
+            return out
+    except Exception:
+        pass
+    return _cache_read_stale(cache_key) or []
+
+
+def fetch_treasury_10y_range(start_year: int, end_year: int) -> List[List[Any]]:
+    """여러 해의 미 재무부 10년물 일별 금리를 병렬 수집해 날짜 오름차순으로 합친다."""
+    years = list(range(start_year, end_year + 1))
+    merged: Dict[str, float] = {}
+    with ThreadPoolExecutor(max_workers=min(8, max(1, len(years)))) as ex:
+        futs = {ex.submit(fetch_treasury_10y_year, y): y for y in years}
+        for fut in as_completed(futs):
+            try:
+                for d, v in fut.result():
+                    merged[str(d)] = float(v)
+            except Exception:
+                continue
+    return [[d, merged[d]] for d in sorted(merged)]
 
 
 # ---------------------------------------------------------------------------
@@ -1349,6 +1410,137 @@ def fetch_crypto_fg(ttl: int = 600) -> Dict[str, Any]:
         return dict(CRYPTO_FG_FALLBACK)
 
 
+def fetch_cnn_fg_history(ttl: int = 1800) -> List[List[Any]]:
+    """CNN Fear & Greed 제공 최대 과거 시계열(약 1년, 일별) [[YYYY-MM-DD, score], ...]."""
+    cache_key = "cnn_fg_hist_v1"
+    cached = _cache_read(cache_key, ttl)
+    if cached is not None:
+        return cached
+    try:
+        r = requests.get(
+            "https://production.dataviz.cnn.io/index/fearandgreed/graphdata",
+            headers={**HEADERS, "Referer": "https://edition.cnn.com/"},
+            timeout=8,
+        )
+        r.raise_for_status()
+        hist = ((r.json().get("fear_and_greed_historical") or {}).get("data") or [])
+        by_day: Dict[str, float] = {}
+        for pt in hist:
+            try:
+                d = time.strftime("%Y-%m-%d", time.gmtime(float(pt.get("x")) / 1000.0))
+                by_day[d] = round(float(pt.get("y")), 1)
+            except Exception:
+                continue
+        pts: List[List[Any]] = [[d, by_day[d]] for d in sorted(by_day)]
+        if pts:
+            _cache_write(cache_key, pts)
+            return pts
+    except Exception:
+        pass
+    return _cache_read_stale(cache_key) or []
+
+
+def fetch_crypto_fg_history(limit: int = 0, ttl: int = 1800) -> List[List[Any]]:
+    """alternative.me 크립토 Fear & Greed — limit=0이면 제공 시작(2018-02)부터 전체."""
+    cache_key = f"crypto_fg_hist_{limit}_v1"
+    cached = _cache_read(cache_key, ttl)
+    if cached is not None:
+        return cached
+    try:
+        r = requests.get(
+            f"https://api.alternative.me/fng/?limit={limit}&format=json",
+            headers=HEADERS,
+            timeout=8,
+        )
+        r.raise_for_status()
+        arr = r.json().get("data") or []
+        by_day: Dict[str, int] = {}
+        for it in arr:
+            try:
+                ts = int(it.get("timestamp", 0))
+                d = time.strftime("%Y-%m-%d", time.gmtime(ts + 32400))
+                by_day[d] = int(it.get("value"))
+            except Exception:
+                continue
+        pts: List[List[Any]] = [[d, by_day[d]] for d in sorted(by_day)]
+        if pts:
+            _cache_write(cache_key, pts)
+            return pts
+    except Exception:
+        pass
+    return _cache_read_stale(cache_key) or []
+
+
+def fetch_cboe_vix_history(ttl: int = 43200) -> List[List[Any]]:
+    """Cboe 공식 VIX 일별 시세 CSV(1990-01-02~) [[YYYY-MM-DD, close], ...]."""
+    cache_key = "cboe_vix_hist_v1"
+    cached = _cache_read(cache_key, ttl)
+    if cached is not None:
+        return cached
+    try:
+        r = requests.get(
+            "https://cdn.cboe.com/api/global/us_indices/daily_prices/VIX_History.csv",
+            headers=HEADERS,
+            timeout=12,
+        )
+        r.raise_for_status()
+        pts: List[List[Any]] = []
+        for ln in r.text.splitlines()[1:]:
+            parts = [p.strip() for p in ln.split(",")]
+            if len(parts) < 5:
+                continue
+            try:
+                dt = datetime.strptime(parts[0], "%m/%d/%Y")
+                val = float(parts[4])
+            except Exception:
+                continue
+            pts.append([dt.strftime("%Y-%m-%d"), val])
+        pts.sort(key=lambda x: x[0])
+        if pts:
+            _cache_write(cache_key, pts)
+            return pts
+    except Exception:
+        pass
+    return _cache_read_stale(cache_key) or []
+
+
+def fetch_btc_blockchain_alltime(ttl: int = 7 * 86400) -> List[List[Any]]:
+    """blockchain.info market-price 올타임 일별 시계열(2010-08-18~, USD) [[YYYY-MM-DD, price], ...].
+
+    응답이 커서(약 6500일) 7일 캐시하고, 최근 구간은 CoinGecko 365일로 보강한다.
+    """
+    cache_key = "btc_bc_all_v1"
+    cached = _cache_read(cache_key, ttl)
+    if cached is not None:
+        return cached
+    try:
+        r = requests.get(
+            "https://api.blockchain.info/charts/market-price",
+            params={"timespan": "all", "format": "json", "sampled": "false"},
+            headers={"User-Agent": HEADERS["User-Agent"], "Accept": "application/json"},
+            timeout=30,
+        )
+        r.raise_for_status()
+        vals = r.json().get("values") or []
+        by_day: Dict[str, float] = {}
+        for it in vals:
+            try:
+                y = float(it.get("y"))
+                if y <= 0:
+                    continue  # 거래 시작 이전 0값 제외
+                d = time.strftime("%Y-%m-%d", time.gmtime(float(it.get("x"))))
+                by_day[d] = round(y, 2)
+            except Exception:
+                continue
+        pts: List[List[Any]] = [[d, by_day[d]] for d in sorted(by_day)]
+        if pts:
+            _cache_write(cache_key, pts)
+            return pts
+    except Exception:
+        pass
+    return _cache_read_stale(cache_key) or []
+
+
 def _compute_fed() -> Dict[str, Any]:
     today = now_kst().date()
     upcoming = None
@@ -1444,6 +1636,48 @@ def compute_macro_extra() -> Dict[str, Any]:
 # 자체 6축 공포탐욕 지수
 # ---------------------------------------------------------------------------
 
+def _fg_scores(bars: List[Dict[str, Any]], vbars: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """지수 일봉 + VIX 일봉으로 자체 6축 공포탐욕 점수를 일별로 산출(130봉 이후부터)."""
+    vol_map = {b["d"]: b["c"] for b in vbars}
+    closes = [b["c"] for b in bars]
+    ma20 = sma_series(closes, 20)
+    ma60 = sma_series(closes, 60)
+    ma125 = sma_series(closes, 125)
+    rsi14 = rsi_series(closes, 14)
+    out: List[Dict[str, Any]] = []
+    for i in range(130, len(bars)):
+        c = closes[i]
+        m125 = ma125[i] or c
+        s_mom = clamp(50.0 + ((c / m125 - 1.0) * 100.0) * 5.0)
+        v_cur = vol_map.get(bars[i]["d"], vbars[-1]["c"] if vbars else 18.0)
+        v_win = [vol_map[b["d"]] for b in bars[max(0, i - 60) : i + 1] if b["d"] in vol_map]
+        v_avg = sum(v_win) / len(v_win) if v_win else 18.0
+        s_vol = clamp(50.0 + ((v_avg - v_cur) / max(v_avg, 1.0)) * 160.0)
+        s_rsi = clamp(rsi14[i] if rsi14[i] is not None else 50.0)
+        win52 = bars[max(0, i - 252) : i + 1]
+        hi52 = max(b["h"] for b in win52)
+        lo52 = min(b["l"] for b in win52)
+        s_52w = clamp(((c - lo52) / max(hi52 - lo52, 1e-9)) * 100.0)
+        m20 = ma20[i] or c
+        s_st = clamp(50.0 + ((c / m20 - 1.0) * 100.0) * 10.0)
+        m60 = ma60[i] or c
+        s_lt = clamp(50.0 + ((c / m60 - 1.0) * 100.0) * 7.0)
+        total = round(s_mom * 0.18 + s_vol * 0.18 + s_rsi * 0.16 + s_52w * 0.16 + s_st * 0.16 + s_lt * 0.16)
+        out.append({
+            "d": bars[i]["d"],
+            "score": total,
+            "axes": [
+                {"label": "지수 모멘텀", "score": round(s_mom)},
+                {"label": "하락 변동성", "score": round(s_vol)},
+                {"label": "RSI", "score": round(s_rsi)},
+                {"label": "52주 고점", "score": round(s_52w)},
+                {"label": "단기 추세", "score": round(s_st)},
+                {"label": "장기 추세", "score": round(s_lt)},
+            ],
+        })
+    return out
+
+
 def compute_fear_greed(market: str) -> Dict[str, Any]:
     market = market.lower()
     mapping = {
@@ -1463,48 +1697,7 @@ def compute_fear_greed(market: str) -> Dict[str, Any]:
 
     bars, _, _ = fetch_daily_bars(sym, days=750)
     vbars, _, _ = fetch_daily_bars(vol_sym, days=750)
-    vol_map = {b["d"]: b["c"] for b in vbars}
-
-    closes = [b["c"] for b in bars]
-    ma20 = sma_series(closes, 20)
-    ma60 = sma_series(closes, 60)
-    ma125 = sma_series(closes, 125)
-    rsi14 = rsi_series(closes, 14)
-
-    def score_at(i: int) -> Optional[Dict[str, Any]]:
-        if i < 130:
-            return None
-        c = closes[i]
-        m125 = ma125[i] or c
-        s_mom = clamp(50.0 + ((c / m125 - 1.0) * 100.0) * 5.0)
-        v_cur = vol_map.get(bars[i]["d"], vbars[-1]["c"] if vbars else 18.0)
-        v_win = [vol_map[b["d"]] for b in bars[max(0, i - 60) : i + 1] if b["d"] in vol_map]
-        v_avg = sum(v_win) / len(v_win) if v_win else 18.0
-        s_vol = clamp(50.0 + ((v_avg - v_cur) / max(v_avg, 1.0)) * 160.0)
-        s_rsi = clamp(rsi14[i] if rsi14[i] is not None else 50.0)
-        win52 = bars[max(0, i - 252) : i + 1]
-        hi52 = max(b["h"] for b in win52)
-        lo52 = min(b["l"] for b in win52)
-        s_52w = clamp(((c - lo52) / max(hi52 - lo52, 1e-9)) * 100.0)
-        m20 = ma20[i] or c
-        s_st = clamp(50.0 + ((c / m20 - 1.0) * 100.0) * 10.0)
-        m60 = ma60[i] or c
-        s_lt = clamp(50.0 + ((c / m60 - 1.0) * 100.0) * 7.0)
-        total = round(s_mom * 0.18 + s_vol * 0.18 + s_rsi * 0.16 + s_52w * 0.16 + s_st * 0.16 + s_lt * 0.16)
-        return {
-            "d": bars[i]["d"],
-            "score": total,
-            "axes": [
-                {"label": "지수 모멘텀", "score": round(s_mom)},
-                {"label": "하락 변동성", "score": round(s_vol)},
-                {"label": "RSI", "score": round(s_rsi)},
-                {"label": "52주 고점", "score": round(s_52w)},
-                {"label": "단기 추세", "score": round(s_st)},
-                {"label": "장기 추세", "score": round(s_lt)},
-            ],
-        }
-
-    hist = [s for i in range(max(130, len(bars) - 260), len(bars)) if (s := score_at(i)) is not None]
+    hist = _fg_scores(bars, vbars)[-260:]
     if not hist:
         raise ValueError("공포탐욕 지수 산출 데이터가 부족합니다.")
 
@@ -1548,12 +1741,268 @@ def compute_fear_greed(market: str) -> Dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
+# 확대 차트용 장기 시계열 (data/history.json — 그래프 클릭 시 지연 로드)
+# ---------------------------------------------------------------------------
+
+HIST_NAVER_DAYS = 20000     # 네이버 해외지수·국내지수 장기 조회 일수(달력일, API 제공 시작까지)
+HIST_RECENT_DAYS = 730      # 최근 2년은 일별 보관
+HIST_WEEKLY_YEARS = 10      # 2~10년은 주별, 10년 초과는 월별로 압축
+
+
+def _downsample_series(points: List[List[Any]], digits: int = 2) -> List[List[Any]]:
+    """최근 2년은 일별, 2~10년은 주별(주 마지막 값), 10년 초과는 월별(월 마지막 값)로 압축한다."""
+    pts: List[List[Any]] = []
+    for d, v in points:
+        try:
+            fv = float(v)
+        except Exception:
+            continue
+        if fv != fv:  # NaN
+            continue
+        pts.append([str(d), int(round(fv)) if digits == 0 else round(fv, digits)])
+    pts.sort(key=lambda x: x[0])
+    if not pts:
+        return []
+    last_dt = datetime.strptime(pts[-1][0], "%Y-%m-%d")
+    recent_cut = (last_dt - timedelta(days=HIST_RECENT_DAYS)).strftime("%Y-%m-%d")
+    weekly_cut = (last_dt - timedelta(days=int(365.25 * HIST_WEEKLY_YEARS))).strftime("%Y-%m-%d")
+    out: List[List[Any]] = []
+    last_wk = None
+    last_mo = None
+    for d, val in pts:
+        if d >= recent_cut:
+            out.append([d, val])
+            last_wk = None
+            last_mo = None
+        elif d >= weekly_cut:
+            try:
+                iso = datetime.strptime(d, "%Y-%m-%d").isocalendar()
+                wk = (iso[0], iso[1])
+            except Exception:
+                wk = d[:7]
+            if wk != last_wk:
+                out.append([d, val])
+                last_wk = wk
+            else:
+                out[-1] = [d, val]
+            last_mo = None
+        else:
+            mo = d[:7]
+            if mo != last_mo:
+                out.append([d, val])
+                last_mo = mo
+            else:
+                out[-1] = [d, val]
+            last_wk = None
+    return out
+
+
+def _hist_line(title, points, digits, unit, change_mode, guides, source, note="", freq="일별", color="#4fd1ff"):
+    """확대 모달용 선/영역 시계열 객체 — points는 다운샘플링 전 원본 [[YYYY-MM-DD, 값], ...]."""
+    raw: List[List[Any]] = []
+    for d, v in points:
+        try:
+            fv = float(v)
+        except Exception:
+            continue
+        if fv != fv:
+            continue
+        raw.append([str(d), fv])
+    raw.sort(key=lambda x: x[0])
+    pts = _downsample_series(raw, digits)
+    res_note = ""
+    if raw:
+        span_days = (datetime.strptime(raw[-1][0], "%Y-%m-%d") - datetime.strptime(raw[0][0], "%Y-%m-%d")).days
+        if span_days > HIST_RECENT_DAYS + 30:
+            res_note = "표시 간격: 최근 2년 일별 · 2~10년 주별 · 10년 초과 월별(각 기간 마지막 값)"
+    return {
+        "title": title, "freq": freq, "unit": unit, "digits": digits, "changeMode": change_mode,
+        "color": color, "guides": guides or [], "source": source,
+        "note": (note + " " + res_note).strip(),
+        "rawCount": len(raw), "count": len(pts),
+        "rawStart": raw[0][0] if raw else None, "rawEnd": raw[-1][0] if raw else None,
+        "start": pts[0][0] if pts else None, "end": pts[-1][0] if pts else None,
+        "points": pts,
+    }
+
+
+def _hist_bars_pairs(bars: List[Dict[str, Any]]) -> List[List[Any]]:
+    return [[b["d"], b["c"]] for b in bars]
+
+
+def build_history() -> Dict[str, Any]:
+    """확대 모달용 장기 시계열(올타임)을 모아 data/history.json 페이로드를 만든다."""
+    fetchers = {
+        "dxy": lambda: fetch_naver_foreign_index_daily(".DXY", days=HIST_NAVER_DAYS, ttl=1800),
+        "vix_cboe": fetch_cboe_vix_history,
+        "vix_naver": lambda: fetch_naver_foreign_index_daily(".VIX", days=HIST_NAVER_DAYS, ttl=1800),
+        "us10y": lambda: fetch_treasury_10y_range(1990, now_kst().year),
+        "cnnFg": fetch_cnn_fg_history,
+        "cryptoFg": fetch_crypto_fg_history,
+        "btc_bc": fetch_btc_blockchain_alltime,
+        "btc_cg": lambda: fetch_btc_usd_daily(365),
+        "ixic": lambda: fetch_naver_foreign_index_daily(".IXIC", days=HIST_NAVER_DAYS, ttl=1800),
+        "dji": lambda: fetch_naver_foreign_index_daily(".DJI", days=HIST_NAVER_DAYS, ttl=1800),
+        "ks11": lambda: fetch_naver_kr_daily("KOSPI", HIST_NAVER_DAYS),
+        "kq11": lambda: fetch_naver_kr_daily("KOSDAQ", HIST_NAVER_DAYS),
+    }
+    raw: Dict[str, Any] = {}
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        futs = {ex.submit(fn): name for name, fn in fetchers.items()}
+        for fut in as_completed(futs):
+            name = futs[fut]
+            try:
+                raw[name] = fut.result()
+            except Exception:
+                raw[name] = []
+
+    series: Dict[str, Any] = {}
+    series["dxy"] = _hist_line(
+        "달러인덱스 (DXY)", _hist_bars_pairs(raw.get("dxy", [])), 3, "pt", "pct",
+        [
+            {"v": 100.0, "label": "100 중립", "color": "#94a3b8"},
+            {"v": 103.0, "label": "103", "color": "#94a3b8"},
+            {"v": 106.0, "label": "106 저항", "color": "#f96875"},
+        ],
+        "네이버 금융 해외지수 .DXY 일봉",
+        "DXY 지수 자체의 공개 API 제공 시작(2011-01-03)부터입니다. 106 이상 강달러 · 100 미만 약달러 구간",
+        color="#4fd1ff",
+    )
+    series["us10y"] = _hist_line(
+        "미 10년물 국채금리", raw.get("us10y", []), 3, "%", "bp",
+        [
+            {"v": 4.5, "label": "4.5% 부담", "color": "#f5b841"},
+            {"v": 5.0, "label": "5.0% 압박", "color": "#f96875"},
+        ],
+        "미 재무부(US Treasury) 일별 국채 수익률 곡선 CSV",
+        "미 재무부 일별 수익률 곡선 제공 시작(1990-01-02)부터 올타임. 4.5% 이상 밸류에이션 부담 · 5.0% 이상 긴축 압박 구간",
+        color="#a78bfa",
+    )
+    vix_raw = raw.get("vix_cboe") or raw.get("vix_naver") or []
+    series["vix"] = _hist_line(
+        "미국 VIX (CBOE)", vix_raw, 2, "pt", "pct",
+        [
+            {"v": 15.0, "label": "15 안정 상한", "color": "#32d583"},
+            {"v": 20.0, "label": "20 경계", "color": "#f5b841"},
+            {"v": 30.0, "label": "30 공포", "color": "#f96875"},
+        ],
+        "CBOE VIX 공식 이력 CSV(VIX_History.csv, 1990-01-02~)",
+        "1990-01-02부터 올타임. 15 미만 안정 · 20 이상 경계 · 30 이상 공포 구간",
+        color="#f5b841",
+    )
+
+    vk_pairs: List[List[Any]] = []
+    try:
+        p = _vkospi_hist_path()
+        if p.exists():
+            hd = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(hd, dict):
+                for k in sorted(hd.keys()):
+                    val = hd[k]
+                    if isinstance(val, (int, float)):
+                        vk_pairs.append([str(k), float(val)])
+    except Exception:
+        pass
+    if not vk_pairs:
+        vk_pairs = [[k, v] for k, v in sorted(VKOSPI_SEED_HIST.items())]
+    series["vkospi"] = _hist_line(
+        "코스피200 변동성지수 (VKOSPI)", vk_pairs, 2, "pt", "pt",
+        [
+            {"v": 15.0, "label": "15 안정", "color": "#32d583"},
+            {"v": 20.0, "label": "20 경계", "color": "#f5b841"},
+            {"v": 30.0, "label": "30 공포", "color": "#f96875"},
+        ],
+        "KRX 코스피200 변동성지수 종가 (KOSPI Monitor 요약 JSON 경유)",
+        "무료 공개 API에 VKOSPI 장기 시계열이 없어(KRX Open API는 인증키·이용신청 필요, KRX 정보데이터시스템은 로그인 필요) 현재값과 최근 누적치만 표시합니다. 매 갱신마다 하루씩 누적되며, 누적이 짧을 때는 '전체'만 활성화됩니다.",
+        color="#38bdf8",
+    )
+
+    series["cnnFg"] = _hist_line(
+        "CNN Fear & Greed", raw.get("cnnFg", []), 1, "/100", "pt",
+        [
+            {"v": 25.0, "label": "25 극단 공포", "color": "#60a5fa"},
+            {"v": 75.0, "label": "75 극단 탐욕", "color": "#f96875"},
+        ],
+        "CNN Business · Fear & Greed Index (production.dataviz.cnn.io)",
+        "CNN이 제공하는 최대 과거 시계열(약 1년)입니다. 그 이전 구간은 공개 API에서 제공하지 않습니다.", color="#f5b841",
+    )
+    series["cryptoFg"] = _hist_line(
+        "크립토 Fear & Greed", raw.get("cryptoFg", []), 0, "/100", "pt",
+        [
+            {"v": 25.0, "label": "25 극단 공포", "color": "#60a5fa"},
+            {"v": 75.0, "label": "75 극단 탐욕", "color": "#f96875"},
+        ],
+        "alternative.me · Crypto Fear & Greed Index (limit=0 전체)",
+        "alternative.me가 제공하는 시작(2018-02-01)부터 올타임 전체입니다.", color="#fb923c",
+    )
+
+    btc_merged: Dict[str, float] = {}
+    for d, v in (raw.get("btc_bc") or []):
+        try:
+            btc_merged[str(d)] = float(v)
+        except Exception:
+            continue
+    for b in (raw.get("btc_cg") or []):
+        try:
+            btc_merged[str(b["d"])] = float(b["c"])
+        except Exception:
+            continue
+    btc_pairs = [[d, btc_merged[d]] for d in sorted(btc_merged)]
+    series["btc"] = _hist_line(
+        "비트코인 (BTC/USD)", btc_pairs, 2, "$", "pct", [],
+        "blockchain.info market-price(2010-08-18~) + CoinGecko 최근 365일",
+        "blockchain.info 올타임 시계열(첫 거래 2010-08-18)과 CoinGecko 최근 1년을 합쳤습니다.", color="#fb923c",
+    )
+    series["dji"] = _hist_line(
+        "다우존스 산업평균 (^DJI)", _hist_bars_pairs(raw.get("dji", [])), 2, "pt", "pct", [],
+        "네이버 금융 해외지수 .DJI 일봉",
+        "네이버 금융 해외지수 제공 시작(2010-07-09)부터 올타임.", color="#94a3b8",
+    )
+
+    # 자체 6축 공포탐욕 — 일봉 장기 시계열 + VIX로 올타임 점수를 다시 계산해 압축 보관
+    vix_pairs = raw.get("vix_cboe") or raw.get("vix_naver") or []
+    vix_bars = [{"d": d, "o": float(v), "h": float(v), "l": float(v), "c": float(v), "v": 0} for d, v in vix_pairs]
+    btc_bars = [{"d": d, "o": v, "h": v, "l": v, "c": v, "v": 0} for d, v in btc_pairs]
+    fg_specs = [
+        ("fg_nasdaq", "나스닥 자체 공포탐욕 (6축)", raw.get("ixic") or [], "나스닥 종합 일봉 + VIX 6축 산출"),
+        ("fg_kospi", "코스피 자체 공포탐욕 (6축)", raw.get("ks11") or [], "코스피 종합 일봉 + VIX 6축 산출"),
+        ("fg_kosdaq", "코스닥 자체 공포탐욕 (6축)", raw.get("kq11") or [], "코스닥 종합 일봉 + VIX 6축 산출"),
+        ("fg_dji", "다우존스 자체 공포탐욕 (6축)", raw.get("dji") or [], "다우존스 일봉 + VIX 6축 산출"),
+        ("fg_crypto", "암호화폐 자체 공포탐욕 (6축)", btc_bars, "비트코인 일봉(2010-08-18~) + VIX 6축 산출"),
+    ]
+    fg_guides = [
+        {"v": 25.0, "label": "25 극단 공포", "color": "#60a5fa"},
+        {"v": 75.0, "label": "75 극단 탐욕", "color": "#f96875"},
+    ]
+    for sid, title, idx_bars, src_note in fg_specs:
+        if len(idx_bars) < 140 or len(vix_bars) < 2:
+            continue
+        scores = _fg_scores(idx_bars, vix_bars)
+        if not scores:
+            continue
+        pts = [[s["d"], s["score"]] for s in scores]
+        series[sid] = _hist_line(
+            title, pts, 0, "/100", "pt", fg_guides, src_note,
+            "이 대시보드가 자체 6축으로 산출한 올타임 점수 이력입니다(임의 보정 없음).", color="#f5b841",
+        )
+
+    now = now_kst()
+    return {
+        "schema": 2,
+        "generatedAt": now.isoformat(timespec="seconds"),
+        "updatedAtKst": now.strftime("%m-%d %H:%M"),
+        "note": "그래프 클릭 시 지연 로드하는 올타임 장기 시계열 · 최근 2년 일별, 2~10년 주별, 10년 초과 월별로 압축 · 제공되지 않는 구간은 표시하지 않습니다.",
+        "series": series,
+    }
+
+# ---------------------------------------------------------------------------
 # 종목 분석 (기존 Flask /api/stock 로직 이관)
 # ---------------------------------------------------------------------------
 
 def analyze_stock(symbol: str, interval: str = "1d", strategy: str = "contrarian") -> Dict[str, Any]:
     interval = interval if interval in ("1d", "1wk", "1mo") else "1d"
-    days = 2600 if interval == "1mo" else (1400 if interval == "1wk" else 900)
+    # 1wk·1mo는 API가 제공하는 올타임(최장 20000달력일≈55년) 일봉을 받아 리샘플하고, 1d는 최근 900일만 받는다.
+    days = 20000 if interval in ("1mo", "1wk") else 900
     daily_bars, meta, src_note = fetch_daily_bars(symbol, days=days)
     if len(daily_bars) < 30:
         raise ValueError("차트 데이터가 충분하지 않습니다.")
@@ -1937,6 +2386,20 @@ def main() -> int:
             except Exception as e:
                 warnings.append(f"fearGreed[{m}]: {e}")
 
+    # 1-b) 확대 모달용 장기 시계열 (그래프 클릭 시 지연 로드) — data/history.json
+    print("· 확대 차트용 장기 시계열(history.json) 수집 중...")
+    try:
+        history = build_history()
+        _write_json(DATA_DIR / "history.json", history)
+        parts = []
+        for sid, s in (history.get("series") or {}).items():
+            parts.append(f"{sid} {s.get('count', 0)}개({s.get('start')}~{s.get('end')})")
+        print(f"  ✓ history.json: {len(history.get('series') or {})}개 시리즈 · {len(json.dumps(history, ensure_ascii=False, separators=(',', ':'))):,}B")
+        print("    " + " · ".join(parts))
+    except Exception as e:
+        warnings.append(f"history: {e}")
+        print(f"  ! history.json 생성 실패: {e}")
+
     # 2) 종목별 분석
     only_set = {s.strip().upper() for s in args.only.split(",") if s.strip()}
     if args.skip_symbols:
@@ -1999,7 +2462,9 @@ def main() -> int:
 
     total_bytes = (DATA_DIR / "dashboard.json").stat().st_size
     sym_bytes = sum(p.stat().st_size for p in SYMBOLS_DIR.glob("*.json"))
-    print(f"완료: dashboard.json {total_bytes:,}B · symbols {len(symbol_index)}개 {sym_bytes:,}B · {time.time() - started:.1f}s")
+    hist_path = DATA_DIR / "history.json"
+    hist_bytes = hist_path.stat().st_size if hist_path.exists() else 0
+    print(f"완료: dashboard.json {total_bytes:,}B · symbols {len(symbol_index)}개 {sym_bytes:,}B · history.json {hist_bytes:,}B · {time.time() - started:.1f}s")
     if warnings:
         print("경고:")
         for w in warnings:

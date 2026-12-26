@@ -45,7 +45,8 @@ GitHub Public 저장소 + **GitHub Pages 정적 사이트**로 운영되며, Git
 ├── index.html                      # 정적 대시보드 (CSS/JS 인라인, 화면 잠금 게이트 포함)
 ├── data/
 │   ├── dashboard.json              # 요약: 거시·심리·실적·공포탐욕(5개 시장)·종목 디렉터리(~22KB)
-│   └── symbols/<FILE>.json         # 종목별 1d/1wk/1mo 분석 + 차트 봉 데이터 (~70–105KB/종목)
+│   ├── history.json                # 확대 차트 모달용 올타임 시계열 13종 (그래프 클릭 시 지연 로드, ~260KB)
+│   └── symbols/<FILE>.json         # 종목별 1d(최근 500봉≈2년)/1wk·1mo(올타임) 분석 + 차트 봉 데이터 (~120–250KB/종목)
 ├── scripts/
 │   ├── update_data.py              # 데이터 수집·지표 계산·JSON 생성 (핵심 스크립트)
 │   └── set_password.py             # 화면 잠금 비밀번호(SHA-256) 설정 도우미
@@ -60,6 +61,13 @@ GitHub Public 저장소 + **GitHub Pages 정적 사이트**로 운영되며, Git
 예) `GOOGL` → `GOOGL.json`, `005930.KS` → `005930_KS.json`, `^KS11` → `KS11.json`, `^GSPC` → `GSPC.json`
 
 ## 3. 로컬 실행·확인 방법
+
+### 확대 차트 모달 · 기간 프리셋 (UI 기능)
+
+- 모든 차트 카드(4대 지수 카드, 달러인덱스·미 10년물 카드, VIX·VKOSPI·CNN F&G·크립토 F&G 카드, 거시 방어 프레임 카드 4종, 자체 공포탐욕 30일 막대)와 메인 캔들스틱+RSI 차트를 **클릭하면 확대 모달**이 열린다(모달 배경 클릭 · `ESC` · `×`로 닫힘).
+- 모달: 기간 버튼 **`1개월·3개월·6개월·1년·3년·5년·10년·전체`** (보유 데이터보다 긴 기간은 비활성화 + 실제 시작일 안내), Canvas(Retina 대응) 선/영역 또는 캔들+RSI 차트, 최고/최저/시작→종료/평균 요약 칩, 마우스·터치 크로스헤어 툴팁, 기준선 점선 가이드.
+- 메인 차트 상단에도 같은 기간 프리셋이 있으며, 현재 봉(`일봉`≈2년)으로 못 보는 기간은 더 긴 봉(`주봉`·`월봉`)으로 자동 전환해 보여 준다. `전체`는 확보한 올타임 전체다.
+- 데이터는 `data/history.json`(지표)을 클릭 시 지연 로드하고, 지수·종목은 `data/symbols/<FILE>.json`의 `1d/1wk/1mo`를 재사용한다.
 
 ```bash
 # 1) 의존성 (requests 하나면 충분)
@@ -101,6 +109,9 @@ for s in d["symbols"]:
         st = j["intervals"][iv]
         assert len(st["bars"][-1]) == 13 and len(st["bars"]) > 25
 print("OK:", len(d["symbols"]), "symbols,", len(d["fearGreed"]), "fear&greed markets")
+h = json.loads(pathlib.Path("data/history.json").read_text(encoding="utf-8"))
+assert "vix" in h["series"] and len(h["series"]["vix"]["points"]) > 100, "history.json 이상"
+print("OK history.json:", len(h["series"]), "series")
 PY
 
 # JS 문법 (node가 있을 때)
@@ -127,7 +138,8 @@ node --check /tmp/dash.js
 | 파일 | 내용 |
 | --- | --- |
 | `data/dashboard.json` | `meta`(생성 시각·경고), `chips`(빠른 선택 7종), `symbols`(디렉터리), `macro`, `macroExtra`, `fearGreed`(5개 시장) |
-| `data/symbols/<FILE>.json` | 종목 1개의 `intervals: { "1d", "1wk", "1mo" }` — 각각 `analyze_stock()` 결과 전체 |
+| `data/symbols/<FILE>.json` | 종목 1개의 `intervals: { "1d", "1wk", "1mo" }` — 각각 `analyze_stock()` 결과 전체. `1d`는 최근 500봉(약 2년), `1wk`·`1mo`는 API 제공 시작(국내 1990년·미국 2010년 등)부터 올타임 |
+| `data/history.json` | 확대 모달용 올타임 장기 시계열 `series` 13종 (`dxy`, `us10y`, `vix`, `vkospi`, `cnnFg`, `cryptoFg`, `btc`, `dji`, 자체 6축 F&G 5개 시장). 최근 2년 일별 · 2~10년 주별 · 10년 초과 월별로 압축 |
 
 ### 4-3. 종목 목록
 
@@ -147,7 +159,10 @@ node --check /tmp/dash.js
 | 해외 종목·지수 일봉 | Naver `api.stock.naver.com/chart/foreign/{item\|index}/<code>/day` | `nfg2_{i\|s}_<code>` / 240 (DXY·VIX 180) | 만료 캐시 → Yahoo → 실패 |
 | 비트코인 USD 일봉 | CoinGecko `coins/bitcoin/market_chart` (최대 365일) | `cg_btc_usd_v1` / 600 | 만료 캐시 |
 | USD/KRW | Naver `m.stock.naver.com/front-api/marketIndex/prices` `FX_USDKRW` | `naver_fx_usdkrw_v1` / 600 | 만료 캐시 → 0값(카드 "시세 대기") |
-| 미 10년물 | US Treasury `daily-treasury-rates.csv/<년>` | `ust_10y_v1` / 1800 | 만료 캐시 → CNBC US10Y → 폴백 5.04%(2026-12-24) |
+| 미 10년물 | US Treasury `daily-treasury-rates.csv/<년>` (1990년~ 현재 연도별 병렬, `update_data.py`의 확대 시리즈용) | `ust_10y_v1` / 1800 · `ust_10y_y_<년>_v2` / 올해 1일·과거 30일 | 만료 캐시 → CNBC US10Y → 폴백 5.04%(2026-12-24) |
+| VIX 올타임 | Cboe 공식 CSV `cdn.cboe.com/.../VIX_History.csv` (1990-01-02~) | `cboe_vix_hist_v1` / 43200 | 만료 캐시 → 네이버 `.VIX`(2011년~) |
+| 비트코인 올타임 | blockchain.info `charts/market-price?timespan=all&sampled=false` (2010-08-18~) + CoinGecko 최근 365일 | `btc_bc_all_v1` / 7일 | 만료 캐시 |
+| 크립토 F&G 올타임 | `api.alternative.me/fng/?limit=0` (2018-02-01~ 전체) | `crypto_fg_hist_0_v1` / 1800 | 만료 캐시 |
 | 해외 심볼 최후 폴백 | Yahoo `query2/query1 .../v8/finance/chart` (자주 429) | `yfd_<sym>_<range>` / 300 | 만료 캐시 → 실패 |
 | 거시 번들(지수 4·VIX·DXY·10Y·BTC·FX·탈출/회복 점수) | 위 소스 조합, 병렬 조회 | `macro_bundle_v4` / 120 | 부분 실패 시 해당 값 폴백, 나머지 정상 |
 | 달러·금리·FOMC·실적 번들 | 위 소스 + 내장 상수(FOMC·실적 캘린더) | `macro_extra_v2` / 120 | 항목별 캐시→폴백 상수 |
@@ -173,6 +188,7 @@ node --check /tmp/dash.js
 - 판단: 4개 관점(추세추종·평균회귀·수급·매크로) 점수 → 종합 점수·판정 배너, 매수/매도 조건 4종 hit 수, 안전장치 4종, FAKE 돌파·2차 하락·60봉 평균 체크.
 - 거시 방어 프레임: VIX·DXY·미 10년물·QQQ 100일선으로 **탈출 단계(/4)**, VIX 안정·QQQ 20일선·S&P 500 100일선으로 **회복 단계(/3)**, 지수환경 점수(0~100).
 - 자체 6축 공포탐욕: 지수 모멘텀(125일선 대비)·하락 변동성(VIX)·RSI·52주 고점 위치·단기 추세(20일선)·장기 추세(60일선) 가중 평균. CNN·크립토 공식 지수와는 별개.
+- 확대 차트용 장기 시계열(`build_history()`): 각 소스의 올타임 원본에서 **최근 2년 일별 · 2~10년 주별 · 10년 초과 월별(각 기간 마지막 값)**로 압축해 `data/history.json`에 담는다. 자체 6축 F&G는 장기 일봉 + VIX(Cboe)로 올타임 점수를 다시 계산해 같은 규칙으로 압축한다. VKOSPI는 무료 공개 장기 소스가 없어(KRX Open API 인증키 필요) 누적치만 담고 모달에 한계를 표시한다.
 
 ## 5. 데이터 스키마
 
@@ -296,6 +312,33 @@ node --check /tmp/dash.js
 - 지표가 없는 초입 구간은 `null`.
 - KRW 종목은 가격류를 정수로, USD 종목은 소수 2자리로 반올림해 저장합니다(파일 크기 절감).
 - `bars`는 마지막 `BAR_CAP`봉만 담으므로 `signals[].idx`도 그에 맞춰 조정되어 있습니다.
+
+### 5-3. `data/history.json` (확대 차트 모달용 · 클릭 시 지연 로드)
+
+```jsonc
+{
+  "schema": 2,
+  "generatedAt": "2026-12-26T16:04:44+09:00",
+  "updatedAtKst": "12-26 16:04",
+  "note": "그래프 클릭 시 지연 로드하는 올타임 장기 시계열 …",
+  "series": {
+    "vix": {
+      "title": "미국 VIX (CBOE)", "freq": "일별", "unit": "pt", "digits": 2, "changeMode": "pct",
+      "color": "#f5b841", "guides": [{ "v": 20, "label": "20 경계", "color": "#f5b841" }],
+      "source": "CBOE VIX 공식 이력 CSV(VIX_History.csv, 1990-01-02~)", "note": "…",
+      "rawCount": 9345, "rawStart": "1990-01-02", "rawEnd": "2026-12-24",
+      "count": 1259, "start": "1990-01-31", "end": "2026-12-24",
+      "points": [["1990-01-31", 18.99], ["1990-02-28", 19.34] /* … 최근 2년은 일별 */]
+    }
+  }
+}
+```
+
+- 시리즈 키: `dxy`, `us10y`, `vix`, `vkospi`, `cnnFg`, `cryptoFg`, `btc`, `dji`, `fg_nasdaq`, `fg_kospi`, `fg_kosdaq`, `fg_dji`, `fg_crypto`.
+- `points`는 `[[YYYY-MM-DD, 값], ...]` 오름차순이며, 최근 2년 일별 · 2~10년 주별 · 10년 초과 월별로 압축돼 있다(`rawCount`=압축 전 원본 포인트 수).
+- `unit`: `pt`(지수 포인트)·`%`·`$`·`/100`(F&G 0~100). `changeMode`: `pct`(등락률 %) · `bp`(금리 bp) · `pt`(포인트 차).
+- `guides`는 모달 차트의 점선 기준선(VIX 15/20/30, 10Y 4.5/5.0, F&G 25/75, DXY 100/103/106 등).
+- 수집 한계: `vkospi`는 누적 2일치만 존재(KRX Open API 인증키 필요), `cnnFg`는 CNN API 제공 최대 1년, `dxy`는 DXY 지수 자체 공개 API 제공 시작(2011-01-03)부터다.
 
 ## 6. 화면 잠금 (가족 공유용 · 클라이언트 사이드)
 
