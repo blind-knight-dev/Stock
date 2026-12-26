@@ -264,9 +264,15 @@ def fetch_naver_kr_daily(code: str, days: int = 800, ttl: int = 240) -> List[Dic
             o, h, l, c, v = row[1], row[2], row[3], row[4], row[5]
             if None in (o, h, l, c):
                 continue
+            try:
+                o, h, l, c = float(o), float(h), float(l), float(c)
+            except Exception:
+                continue
+            if min(o, h, l, c) <= 0:
+                continue  # 소스의 휴일·오류 행(0값) 제외
             bars.append({
                 "d": f"{ds[:4]}-{ds[4:6]}-{ds[6:8]}",
-                "o": float(o), "h": float(h), "l": float(l), "c": float(c), "v": int(v or 0),
+                "o": o, "h": h, "l": l, "c": c, "v": int(v or 0),
             })
         if bars:
             _cache_write(cache_key, {"span": span, "bars": bars})
@@ -315,13 +321,15 @@ def fetch_naver_foreign_daily(reuters_code: str, is_index: bool = False, days: i
                 h = it.get("highPrice", c)
                 l = it.get("lowPrice", c)
                 v = it.get("accumulatedTradingVolume", 0)
+                try:
+                    o, h, l, c = float(o if o is not None else c), float(h if h is not None else c), float(l if l is not None else c), float(c)
+                except Exception:
+                    continue
+                if min(o, h, l, c) <= 0:
+                    continue  # 소스의 휴일·오류 행(0값) 제외
                 bars.append({
                     "d": f"{ds[:4]}-{ds[4:6]}-{ds[6:8]}",
-                    "o": float(o if o is not None else c),
-                    "h": float(h if h is not None else c),
-                    "l": float(l if l is not None else c),
-                    "c": float(c),
-                    "v": int(v or 0),
+                    "o": o, "h": h, "l": l, "c": c, "v": int(v or 0),
                 })
         if bars:
             _cache_write(cache_key, {"span": span, "bars": bars})
