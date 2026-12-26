@@ -1516,6 +1516,16 @@ canvas.zm-canvas { display: block; width: 100%; height: 320px; touch-action: pan
     if (!isFinite(a) || !isFinite(b)) return 0;
     return Math.max(0, (b - a) / (365.2425 * 86400000));
   }
+  // 보유 기간이 프리셋 기간의 97%(최소 7일 여유) 이상이면 그 기간을 볼 수 있는 것으로 간주한다.
+  // (예: CNN F&G 364일치도 '1년'으로 열리게 — 달력 기준 12개월보다 며칠 모자라는 경우 보정)
+  function presetCoversSpan(firstDate, lastDate, preset) {
+    if (preset === "all") return true;
+    const months = RANGE_MONTHS[preset];
+    if (!months || !firstDate || !lastDate) return false;
+    const spanDays = (Date.parse(lastDate + "T00:00:00Z") - Date.parse(firstDate + "T00:00:00Z")) / 86400000;
+    const needDays = months * 30.4375;
+    return spanDays >= needDays - Math.max(7, needDays * 0.03);
+  }
   function fmtFloat(v, digits) {
     return Number(v).toLocaleString("en-US", { minimumFractionDigits: digits, maximumFractionDigits: digits });
   }
@@ -1589,10 +1599,9 @@ canvas.zm-canvas { display: block; width: 100%; height: 320px; touch-action: pan
     }
     if (!RANGE_MONTHS[preset]) return current || keys[0];
     const last = latestCandleDate(intervals);
-    const cutoff = shiftMonths(last, RANGE_MONTHS[preset]);
-    if (current && intervals[current] && intervals[current].length >= 2 && intervals[current][0][0] <= cutoff) return current;
+    if (current && intervals[current] && intervals[current].length >= 2 && presetCoversSpan(intervals[current][0][0], last, preset)) return current;
     for (const k of ["1d", "1wk", "1mo"]) {
-      if (intervals[k] && intervals[k].length >= 2 && intervals[k][0][0] <= cutoff) return k;
+      if (intervals[k] && intervals[k].length >= 2 && presetCoversSpan(intervals[k][0][0], last, preset)) return k;
     }
     return null;
   }
@@ -1648,11 +1657,11 @@ canvas.zm-canvas { display: block; width: 100%; height: 320px; touch-action: pan
     if (preset === "all") {
       const earliest = Date.parse(earliestCandleDate(iv) + "T00:00:00Z");
       if (Date.parse(arr[0][0] + "T00:00:00Z") - earliest <= 45 * 86400000) return "all";
-    } else if (RANGE_MONTHS[preset] && arr[0][0] <= shiftMonths(last, RANGE_MONTHS[preset])) {
+    } else if (RANGE_MONTHS[preset] && presetCoversSpan(arr[0][0], last, preset)) {
       return preset;
     }
     for (const p of ["10y", "5y", "3y", "1y", "6m", "3m", "1m"]) {
-      if (arr[0][0] <= shiftMonths(last, RANGE_MONTHS[p])) return p;
+      if (presetCoversSpan(arr[0][0], last, p)) return p;
     }
     return "all";
   }
@@ -1689,9 +1698,9 @@ canvas.zm-canvas { display: block; width: 100%; height: 320px; touch-action: pan
   // ── 확대 모달: 기간별 뷰 계산 ──────────────────────────────────────────
   function lineCut(points, preset) {
     if (preset === "all") return { ok: true, points: points.slice() };
-    const last = points[points.length - 1][0];
-    const cutoff = shiftMonths(last, RANGE_MONTHS[preset]);
-    if (points[0][0] > cutoff) return { ok: false };
+    const firstD = points[0][0], lastD = points[points.length - 1][0];
+    if (!presetCoversSpan(firstD, lastD, preset)) return { ok: false };
+    const cutoff = shiftMonths(lastD, RANGE_MONTHS[preset]);
     let idx = 0;
     for (let i = 0; i < points.length; i++) { if (points[i][0] >= cutoff) { idx = i; break; } }
     const out = points.slice(idx);
@@ -1714,7 +1723,7 @@ canvas.zm-canvas { display: block; width: 100%; height: 320px; touch-action: pan
     const cutoff = shiftMonths(lastDate, RANGE_MONTHS[preset]);
     for (const k of order) {
       const arr = intervals[k];
-      if (arr[0][0] > cutoff) continue;
+      if (!presetCoversSpan(arr[0][0], lastDate, preset)) continue;
       let idx = 0;
       for (let i = 0; i < arr.length; i++) { if (arr[i][0] >= cutoff) { idx = i; break; } }
       const bars = arr.slice(idx);
